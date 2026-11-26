@@ -9,12 +9,17 @@
 #   4. The midpoints of those edges, ordered forward, are the waypoints.
 # Output: /waypoints (PoseArray, base_link, original camera stamp) and RViz
 # markers showing cones, kept / rejected edges, midpoints and the path.
+#
+# The same node also plans from LiDAR cones (cone_drive_lidar.launch.py):
+# left chain on blue_topic, right chain on yellow_topic, camera_forward_offset 0,
+# min_x < 0 to keep the cones beside the car, guards on (waypoint_guard.py).
 
 import math
 import warnings
 
 import rclpy
 from geometry_msgs.msg import Point, Pose, PoseArray
+from nav_msgs.msg import Odometry
 from rclpy.node import Node
 from std_msgs.msg import ColorRGBA
 from visualization_msgs.msg import Marker, MarkerArray
@@ -26,6 +31,7 @@ with warnings.catch_warnings():
     from scipy.spatial import Delaunay
 
 from .path_utils import dist, order_chain, unit
+from .waypoint_guard import WaypointGuard
 
 BLUE, YELLOW = 0, 1
 
@@ -56,6 +62,16 @@ class DelaunayNode(Node):
         self.declare_parameter('max_gap', 3.0)
         self.declare_parameter('pair_slop', 0.05)
         self.declare_parameter('publish_markers', True)
+        # Cones with x <= min_x are dropped. Camera: 0 (nothing usable behind
+        # the lens). LiDAR: about -0.5 to keep the cones beside the car.
+        self.declare_parameter('min_x', 0.0)
+        # Waypoint sanity checks (waypoint_guard.py); off = unchanged behaviour.
+        self.declare_parameter('guards', False)
+        self.declare_parameter('guard_margin', 0.30)
+        self.declare_parameter('guard_kink_tol', 0.30)
+        self.declare_parameter('guard_jump_tol', 0.40)
+        self.declare_parameter('guard_reuse_max', 0.5)
+        self.declare_parameter('odom_topic', '/odom')
 
         p = self.get_parameter
         self._frame = p('output_frame').value
@@ -70,6 +86,15 @@ class DelaunayNode(Node):
         self._max_gap = p('max_gap').value
         self._pair_slop = p('pair_slop').value
         self._publish_markers = p('publish_markers').value
+        self._min_x = p('min_x').value
+        self._guard = None
+        self._odom = None
+        if p('guards').value:
+            self._guard = WaypointGuard(
+                p('guard_margin').value, self._half_width, p('guard_kink_tol').value,
+                p('guard_jump_tol').value, p('guard_reuse_max').value,
+                self._cone_link, self._max_gap, self._max_range)
+            self.create_subscription(Odometry, p('odom_topic').value, self._odom_cb, 10)
 
         self._blue_msg = None
         self._yellow_msg = None
@@ -82,10 +107,16 @@ class DelaunayNode(Node):
         self.get_logger().info(
             f'delaunay_node: edges kept if {self._min_edge}-{self._max_edge} m, '
             f'range <= {self._max_range} m, camera offset {self._cam_offset} m, '
-            f'output frame {self._frame}'
+            f'output frame {self._frame}, min_x {self._min_x} m, '
+            f'guards {"on" if self._guard else "off"}'
         )
 
     # ------------------------------------------------------------ inputs
+    def _odom_cb(self, msg):
+        q = msg.pose.pose.orientation
+        yaw = math.atan2(2.0 * (q.w * q.z + q.x * q.y), 1.0 - 2.0 * (q.y * q.y + q.z * q.z))
+        self._odom = (msg.pose.pose.position.x, msg.pose.pose.position.y, yaw)
+
     # yolo_node publishes blue and yellow for every frame with the same
     # header, so we wait until both halves of one frame have arrived.
     def _blue_cb(self, msg):
@@ -122,7 +153,7 @@ class DelaunayNode(Node):
         for pose in msg.poses:
             x = pose.position.x + self._cam_offset
             y = pose.position.y
-            if x <= 0.0 or math.hypot(x, y) > self._max_range:
+            if x <= self._min_x or math.hypot(x, y) > self._max_range:
                 continue
             pts.append((x, y))
         return pts
@@ -143,6 +174,11 @@ class DelaunayNode(Node):
             max_first=self._max_range,
         )
 
+        if self._guard is not None:
+            waypoints = self._guard.corridor(waypoints, blue, yellow)
+            waypoints = self._guard.drop_kinks(waypoints)
+            waypoints = self._guard.check_jump(waypoints, self._odom, stamp_sec(stamp))
+
         if midpoints and fallback:
             mode = 'pairs+fallback'
         elif midpoints:
@@ -152,7 +188,10 @@ class DelaunayNode(Node):
         else:
             mode = 'no waypoints'
 
-        self._publish_waypoints(waypoints, stamp)
+        if waypoints or self._guard is None:
+            # with guards, an empty result is not published: the controller's
+            # HOLD (fresh_timeout) handles it instead of an empty path
+            self._publish_waypoints(waypoints, stamp)
         if self._publish_markers:
             self._publish_debug(blue, yellow, kept, rejected, midpoints,
                                 fallback, waypoints, gaps, mode, stamp)

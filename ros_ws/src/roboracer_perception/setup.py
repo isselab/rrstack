@@ -23,7 +23,7 @@ setup(
     zip_safe=True,
     maintainer='tarunbhyri9',
     maintainer_email='tarunbhyri9@todo.todo',
-    description='YOLO cone detection for the RoboRacer stack',
+    description='Cone detection for the RoboRacer stack: YOLO (camera) and LiDAR chaining',
     license='MIT',
     extras_require={
         'test': [
@@ -33,6 +33,7 @@ setup(
     entry_points={
         'console_scripts': [
             'yolo_node = roboracer_perception.yolo_node:main',
+            'lidar_cone_node = roboracer_perception.lidar_cone_node:main',
         ],
     },
 )

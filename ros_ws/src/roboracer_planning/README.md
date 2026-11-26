@@ -12,6 +12,9 @@ camera ─► yolo_node ─► delaunay_node ─► waypoint_pursuit_node ─►
 
 A second controller, `centerline_pid_node`, is kept as an alternative (`controller:=pid`).
 
+A second perception path uses the **LiDAR** instead of YOLO: 1.72 m/s average in Gazebo, no cone contact (closest gap +0.17 m).
+See [LiDAR cone pipeline](#lidar-cone-pipeline-no-yolo).
+
 ---
 
 ## Algorithm
@@ -386,6 +389,181 @@ Functions handling these carry a comment with the same tag (`grep -rn "R8" robor
 | Car drives slowly in wall-clock time | Real-time factor: `ign topic -e -t /stats -n 1`. YOLO runs on the CPU; a hot laptop throttles. Driving stays correct (all nodes on sim time) |
 | Car "off track" in an odometry plot | `/odom` is wheel odometry and drifts (~1.7 m in a few metres). Use Gazebo's pose (`/world/<world>/dynamic_pose/info`) for evaluation |
 | `UserWarning: A NumPy version ...` from scipy | Harmless (system scipy 1.8 with newer numpy) |
+
+---
+
+## LiDAR cone pipeline (no YOLO)
+
+The same planner and controller, fed by the LiDAR instead of the camera. `lidar_cone_node`
+([roboracer_perception](../roboracer_perception/README.md#lidar_cone_node)) clusters the scan into
+cones and chains them into a left and a right row. `delaunay_node` plans on the rows exactly as on
+blue/yellow cones. The camera is only used to check the colour of a long link (a missing cone).
+
+```text
+/scan ─► lidar_cone_node ─► /cones/left, /cones/right ─► delaunay_node ─► waypoint_pursuit_node ─► /drive
+          ^ colour check (camera, long links only)        (guards on)
+sim only: /drive ─► steering_lag_compensator ─► /drive_sim ─► drive_to_cmd_vel ─► Gazebo
+real car: /drive ─► VESC
+```
+
+### Comparison with the YOLO–Delaunay (camera) pipeline
+
+| | YOLO–Delaunay (camera) | LiDAR–Delaunay |
+|---|---|---|
+| Cone detection | YOLO on the RGB image + depth | Cone-sized clusters in the 2D scan, no neural network |
+| Field of view | camera, ~1.5–6.5 m ahead, narrow | ~270°, up to 3.5 m, **including beside the car** |
+| Blind zone | ~1.5 m in front of the car | none beside / in front (only the cut at 3.5 m) |
+| Left / right | cone colour (blue / yellow) | row it was chained into; colour only checks long links |
+| Processing | YOLO on CPU: slow (car: ~2.6 fps, waypoint latency up to ~4 s) | ~1.4 ms per scan |
+| Dependencies | `ultralytics` / `torch`, trained weights | NumPy, OpenCV (colour check) |
+| Gazebo speed cap (default) | 1.5 m/s | 2.5 m/s |
+| Gazebo average speed | 1.03 m/s | **1.72 m/s** |
+| Gazebo laps without contact | 1.25 (closest gap +0.20 m) | 3 checked (closest gap +0.17 m) |
+| Faster | 2.0 m/s: cone hit at the hairpin, lap 2 | 3.0 m/s: 2.04 m/s average (short run); no curve slowing: hairpin contact |
+| Weak spots | shaded cones (low score), far cones merged in the image, latency | short view in tight curves (hairpin: ~0.6 m of path), other objects of cone width, cone size must be set |
+| Real car | driven: office track at 0.8 m/s, stable laps (~0.14 m off centre) | **not yet driven** |
+
+### What changes compared with the camera pipeline
+
+| Part | Camera pipeline | LiDAR pipeline |
+|---|---|---|
+| Cones | YOLO + depth, ~1.5–6.5 m ahead | LiDAR clusters, ~270°, up to 3.5 m, also **beside** the car |
+| Left / right | colour (blue / yellow) | row it was chained into (`/cones/left` → `blue_topic`, `/cones/right` → `yellow_topic`) |
+| `delaunay_node` | `camera_forward_offset` 0.37, `min_x` 0 | `camera_forward_offset` 0 (cones already in `base_link`), `min_x` −0.5 (keep cones beside the car), `max_range` 3.5 |
+| Waypoint guards | off | on (`guards: true`, `waypoint_guard.py`) |
+| Speed | 1.5 m/s cap, 1.03 m/s average | 2.5 m/s cap, 1.72 m/s average (sim); 0.8 m/s cap (car, first runs) |
+
+### Waypoint guards (`waypoint_guard.py`, `delaunay_node` with `guards: true`)
+
+1. **Corridor:** every waypoint must lie between the two rows, at least `guard_margin` (0.30 m) from each. A waypoint outside is moved back inside, not dropped.
+2. **Kinks:** a single waypoint more than `guard_kink_tol` (0.30 m) off the line through its neighbours is dropped.
+3. **Jumps:** if the new path near the car differs by more than `guard_jump_tol` (0.40 m) from the last good path (moved with `/odom`), the last good path is reused for at most `guard_reuse_max` (0.5 s). If it stays bad, nothing is published and the controller's HOLD takes over.
+
+With `guards: false` (camera launches) `delaunay_node` behaves as before.
+
+### Launch
+
+```bash
+# simulation (cones world, GUI + RViz)
+ros2 launch roboracer_planning cone_drive_lidar.launch.py
+ros2 launch roboracer_planning cone_drive_lidar.launch.py gui:=false rviz:=false     # headless
+ros2 launch roboracer_planning cone_drive_lidar.launch.py colour_check:=false        # LiDAR only
+
+# real car (LiDAR, RealSense and VESC drivers already running)
+ros2 launch roboracer_planning cone_drive_lidar_car.launch.py                        # 0.8 m/s
+ros2 launch roboracer_planning cone_drive_lidar_car.launch.py rviz:=true laser_x:=0.30 camera_x:=0.35
+```
+
+Simulation stages: Gazebo + car → pipeline at the first `/scan` → RViz at the first `/waypoints`.
+Car stages: camera (only with `colour_check:=true`; a wrong topic name stops here) → `lidar_cone_node` at the first `/scan` → planner + controller at the first `/cones/left`. Nothing is sent on `/drive` before that.
+
+| Argument (sim) | Default | Description |
+|---|---|---|
+| `controller` | `pursuit` | `pursuit` or `pid` |
+| `max_speed` | `2.5` | Speed cap [m/s] |
+| `curve_gain` / `lookahead` | empty (= yaml: 3.0 / 1.8) | Pursuit tuning, only for tests |
+| `colour_check` | `true` | Camera colour check for long links; `false` = LiDAR only |
+| `world`, `gui`, `rviz`, `x`, `y`, `z`, `yaw` | `cones`, `true`, `true`, `0`… | As in `cone_drive.launch.py` |
+
+| Argument (car) | Default | Description |
+|---|---|---|
+| `controller` | `pursuit` | `pursuit` or `pid` |
+| `max_speed` | `0.8` | Speed cap for first runs [m/s] |
+| `track_width` | `1.15` | Office track; sets the chain seeding and the Delaunay gates (`half_track_width` = width/2, `max_edge` = width + 0.45) |
+| `scan_topic`, `odom_topic` | `/scan`, `/odom` | LiDAR, VESC odometry (guards) |
+| `camera_prefix`, `depth_topic` | `/camera/realsense2_camera`, aligned depth | RealSense topics (check with `ros2 topic list`) |
+| `colour_check` | `true` | `false` = LiDAR only, no camera needed |
+| `laser_x`, `camera_x`, `camera_z` | `0.37`, `0.37`, `0.125` | Sensor positions in `base_link` [m]: **sim values, measure on the car** |
+| `cone_min_width`, `cone_max_width`, `cone_radius` | `0.02`, `0.15`, `0.05` | Cone size at scan height [m]: measure on the car |
+| `rviz`, `use_sim_time` | `false`, `false` | RViz; `use_sim_time` only to test against Gazebo |
+
+RViz: `rviz/cone_planning_lidar.rviz` (clusters, rows, seeds, long links, colour checks, waypoints, controller target).
+
+### Simulation setup
+
+| Item | Setting |
+|---|---|
+| Simulator | Ignition Gazebo Fortress, ROS 2 Humble, headless (`gui:=false rviz:=false`) |
+| Track | `cones` world (`flw_cone_track_from_walls.world`): 279 cones, ~111 m lap, ~1.35 m wide, one hairpin |
+| Car | `f110_car`, 2D LiDAR 0.37 m ahead of `base_link`, RGB-D camera; steering lag compensated (`lag_boost` 3) |
+| Isolation | `ROS_LOCALHOST_ONLY=1` and a unique `IGN_PARTITION` per run (other PCs on ROS domain 0 disturb the test) |
+| Contact check | Gazebo's true car pose (20 Hz) + the car's outline (0.49 × 0.30 m) against every cone (collision radius 0.117 m): **closest gap**, below 0 = contact. The cones are static models, so they never move when hit |
+| Recorded per run | laps, lap time, average speed, top speed, closest gap; closest LiDAR return as a second indicator (0.20 m = the LiDAR's minimum, something touching) |
+
+### Simulation results
+
+All results are from Gazebo; **nothing here has been run on the real car yet.**
+Lap time from Gazebo's true pose (start line = start pose). Average speed = lap length (~111 m) / lap time. Speeds in m/s.
+
+Terms used below:
+
+- **Speed cap** (`max_speed`): the fastest the controller may drive, on straights.
+- **`curve_gain`** (`curvature_speed_gain`, default 3.0): how much pure pursuit slows down in curves,
+  `speed = cap / (1 + curve_gain · |curvature|)`. Higher = slower in curves; 0 = always the cap.
+  **Why slow down in curves:** the LiDAR sees only ~3.5 m ahead (in the hairpin ~0.6 m of path) and the
+  wheels need ~0.35 s to follow a steering command (Gazebo lag after compensation). Too fast into a tight
+  curve, the car turns in late, over-rotates and cannot straighten the wheels in time (see below).
+- **`lookahead`** (`lookahead_distance`, default 1.8 m): how far ahead on the path pure pursuit aims.
+  Longer = smoother but cuts corners; shorter = follows the path closer but weaves more.
+- **Figure-8 track:** a second test track shaped like an 8 (two loops that cross in the middle),
+  71 cones, 1.15 m wide like the office track. Its world file is not part of this commit.
+
+#### 1. Sim launch (`cone_drive_lidar.launch.py`, cones world) — the default
+
+| Run | Speed cap | Sim time | Laps | Lap time | Avg speed | Top speed | Closest gap to a cone |
+|---|---|---|---|---|---|---|---|
+| **Colour on (default), contact checked** | **2.5** | 210 s | 3 | **64.4–64.9 s** | **1.72** | 2.50 | **+0.17 m, no contact** (front right, hairpin exit, at 1.4 m/s) |
+| Colour on | 2.5 | 300 s | 4 | 64.4–64.7 s | 1.72 | 2.50 | not measured (closest LiDAR 0.36 m) |
+| Colour off (LiDAR only) | 2.5 | 300 s | 3 | 64.5–64.6 s | 1.72 | 2.50 | not measured (closest LiDAR 0.36 m) |
+
+#### 2. Car launch in Gazebo (`cone_drive_lidar_car.launch.py`)
+
+The **real-car launch file, unchanged**, with Gazebo playing the car: only `use_sim_time:=true` and
+`camera_prefix:=/camera` (Gazebo's camera names) are added. Because the car launch has no simulator
+parts, Gazebo, `steering_lag_compensator` and `drive_to_cmd_vel` are started separately. This checks the
+car's staged start, topics and parameters before driving the real car.
+
+| Run | Speed cap | Sim time | Laps | Lap time | Avg speed | Top speed | Closest gap to a cone |
+|---|---|---|---|---|---|---|---|
+| Cones world, colour on | 0.8 | 300 s | 1 | 185.0 s | 0.60 | 0.80 | not measured (closest LiDAR 0.35 m) |
+| Cones world, colour off | 0.8 | 300 s | 1 | 184.6 s | 0.60 | 0.80 | not measured (closest LiDAR 0.34 m) |
+| Cones world, colour on | 2.5 | 420 s | 6 | 64.5–64.7 s | 1.72 | 2.50 | not measured (closest LiDAR 0.37 m) |
+| Figure-8 track, colour off, `track_width:=1.15` | 0.8 | 300 s | – (no single loop) | – | – | 0.79 | not measured (closest LiDAR 0.37 m) |
+
+#### 3. Faster settings (not used; simulation only, yet to be run on the car)
+
+| Run | Speed cap | Sim time | Laps | Lap time | Avg speed | Top speed | Closest gap to a cone |
+|---|---|---|---|---|---|---|---|
+| Default tuning | 3.0 | 170 s | 1 | 54.7 s | 2.04 | 3.00 | not measured (closest LiDAR 0.36 m) |
+| No slowing in curves (`curve_gain` 0) | 2.5 | 60 s | 0 | – | – | 2.50 | **contact (−0.04 m)**, hairpin, then stuck |
+| `curve_gain` 1.5 | 3.0 | 170 s | 0 | – | – | 3.00 | not measured (closest LiDAR 0.20 m: likely contact) |
+| `curve_gain` 1.5, `lookahead` 2.2 | 3.5 | 170 s | 0 | – | – | 3.50 | not measured (closest LiDAR 0.20 m: likely contact) |
+| `curve_gain` 1.0, `lookahead` 2.5 (2 runs) | 4.0 | 170 s | 0 | – | – | 4.00 | not measured (closest LiDAR 0.20 m: likely contact) |
+
+**What happens without slowing in curves** (2.5 m/s, `curve_gain` 0, recorded at 20 Hz):
+
+1. 0–14.7 s: normal driving at 2.5 m/s, closest gap 0.27–0.42 m.
+2. The car enters the hairpin still at 2.5 m/s (with the default slowing it would be at ~0.6–1 m/s). The
+   LiDAR sees only a short piece of track: waypoints drop from 9 to 2, the farthest one 0.6 m ahead.
+3. The controller asks for more and more steering (0.48 rad), the wheels lag behind (0.28 rad). The car
+   turns in late, then over-rotates.
+4. 15.85 s: the command reverses to straighten (0.05 → −0.18 rad), but the wheels stay turned left
+   (0.30 → 0.34 rad) for the next 0.3 s.
+5. 16.15 s: the front-left corner hits an inner cone at the hairpin exit. The cone is static, so the car
+   stays pinned there with the wheels spinning: odometry keeps counting 2.5 m/s while the true pose does not move.
+
+The faster runs that "drove" hundreds of metres without a lap are the same picture: stuck on a cone, wheels
+spinning. Top speed only shows that the car reached the cap on a straight.
+
+Limit: with ~3.5 m of LiDAR view and the simulator's steering lag, the reactive pipeline tops out at
+about 2.0 m/s average. Camera pipeline for comparison: 1.03 m/s.
+
+### Before the first drive on the car
+
+1. `ros2 topic list`: `/scan`, `/odom`, RealSense prefix (wrong camera topic + colour check = the launch waits, nothing drives).
+2. Measure `laser_x`, `camera_x`, `camera_z` and the cone width at LiDAR height; pass them as arguments.
+3. Cone spacing on the track below `track_width` − 0.25 m (0.9 m on the office track), otherwise the strict (no colour) rows stop early.
+4. Start at `max_speed:=0.8` with `rviz:=true` and check the rows in RViz.
 
 ---
 
