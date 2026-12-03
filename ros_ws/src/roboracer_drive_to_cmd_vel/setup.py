@@ -15,7 +15,7 @@ setup(
     zip_safe=True,
     maintainer='tarunbhyri9',
     maintainer_email='saitarunbhyri9@gmail.com',
-    description='Simulation only: converts /drive (AckermannDriveStamped) to /cmd_vel (Twist) for Gazebo',
+    description='Simulation only: converts Ackermann /drive to Gazebo /cmd_vel.',
     license='MIT',
     extras_require={
         'test': [

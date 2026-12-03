@@ -132,7 +132,8 @@ class SteeringLagCompensator(Node):
                 self._samples.popleft()
 
     def _log_estimate(self):
-        """Live check from /joint_states: how fast do the wheels follow the controller?
+        """
+        Estimate how quickly measured wheel angles follow controller commands.
 
         Fits d(delta)/dt = (wanted - delta) / tau_eff by least squares over the
         last `estimate_window` seconds, where `wanted` is the controller's
